@@ -277,6 +277,18 @@ await lettermint.routes.update('route-id', {
   inbound_quarantine_malware: true,
   inbound_unmatched_action: 'reject',
 });
+
+// Inbound rules: the first rule that matches the From address decides. A domain also covers its
+// subdomains; `allow` skips the spam threshold only for senders that pass DMARC, or aligned DKIM or SPF.
+const rule = await lettermint.routes.inboundRules.create('route-id', {
+  action: 'allow',
+  senders: ['partner.com', 'billing@vendor.com'],
+  position: 1, // leave out to add the rule below the other rules
+});
+await lettermint.routes.inboundRules.update('route-id', rule.data.id, { action: 'quarantine' });
+const { data: rules } = await lettermint.routes.inboundRules.list('route-id');
+await lettermint.routes.inboundRules.delete('route-id', rule.data.id);
+
 const message = await lettermint.messages.retrieve('message-id');
 console.log(message.malware?.signatures); // only set when the scanner found malware
 
@@ -327,6 +339,7 @@ await lettermint.team.apiTokens.delete(teamToken.data.id);
 | `projects.trackingDomain` | `retrieve`, `update`, `delete`, `verify` |
 | `projects.apiTokens` | `list(projectId)`, `iterate(projectId)`, `create(projectId, …)`, `delete(projectId, tokenId)` |
 | `routes` | `list(projectId)`, `iterate(projectId)`, `create(projectId, …)`, `retrieve`, `update`, `delete`, `verifyInboundDomain` |
+| `routes.inboundRules` | `list(routeId)`, `create(routeId, …)`, `update(routeId, ruleId, …)`, `delete(routeId, ruleId)` |
 | `stats` | `retrieve` |
 | `suppressions` | `list`, `iterate`, `create`, `delete` |
 | `team` | `retrieve`, `update`, `usage`, `roles`, `retrieveRole`, `createRole`, `updateRole`, `deleteRole`, `duplicateRole` |
