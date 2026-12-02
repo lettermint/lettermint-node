@@ -271,7 +271,17 @@ const tracking = await lettermint.projects.trackingDomain.update(project.id, { d
 console.log(tracking.data.cname_target);
 await lettermint.projects.trackingDomain.verify(project.id);
 
+// Inbound route settings: hold messages with malware in quarantine (the default), and refuse messages
+// that no inbound rule matches during SMTP (`spam_filter`, the default, lets the spam threshold decide).
+await lettermint.routes.update('route-id', {
+  inbound_quarantine_malware: true,
+  inbound_unmatched_action: 'reject',
+});
+const message = await lettermint.messages.retrieve('message-id');
+console.log(message.malware?.signatures); // only set when the scanner found malware
+
 const stats = await lettermint.stats.retrieve({ from: '2026-10-01', to: '2026-10-31' });
+console.log(stats.totals.complaint_rate); // spam complaints per delivered email (0.002 is 0.2%), or null
 const html = await lettermint.messages.html('message-id');
 
 // Send a sent message again as a new message; leave out the body for every original recipient.

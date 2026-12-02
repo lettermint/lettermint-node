@@ -4,8 +4,13 @@ import {
   type DomainData,
   type DomainDkimTransition,
   type DomainMutationResponse,
+  type InboundMalwareKind,
+  type InboundUnmatchedAction,
   type Lettermint,
   LettermintConfigError,
+  type MessageData,
+  type MessageEventType,
+  type MessageMalwareData,
   type MessageResponse,
   NotFoundError,
   type PendingSendMailResponse,
@@ -18,10 +23,13 @@ import {
   type ProjectTrackingDomainVerificationResponse,
   type RetryWebhookDeliveryResponse,
   type RouteData,
+  type StatsData,
+  type StoreRouteData,
   type TeamApiToken,
   type TeamApiTokenCreatedResponse,
   type TeamInviteData,
   type TeamRoleData,
+  type UpdateRouteData,
   ValidationError,
   type WebhookDeliveryData,
 } from '../src';
@@ -45,8 +53,20 @@ const ids = {
 
 type Call = (lettermint: Lettermint) => Promise<unknown> | AsyncGenerator<unknown>;
 
+/**
+ * Operations that get their SDK method in the next PR of this stack (the inbound
+ * rules of a route). That PR removes this list.
+ */
+const pending = [
+  'DELETE /routes/{routeId}/inbound-rules/{ruleId}',
+  'GET /routes/{routeId}/inbound-rules',
+  'PATCH /routes/{routeId}/inbound-rules/{ruleId}',
+  'POST /routes/{routeId}/inbound-rules',
+] as const satisfies readonly OperationKey[];
+type CoveredKey = Exclude<OperationKey, (typeof pending)[number]>;
+
 /** Every operation of the API, called through its public SDK method. */
-const calls: Record<OperationKey, Call> = {
+const calls: Record<CoveredKey, Call> = {
   'DELETE /domains/{domainId}': (l) => l.domains.delete(ids.domainId),
   'DELETE /domains/{domainId}/dkim/upgrade': (l) => l.domains.cancelDkimUpgrade(ids.domainId),
   'DELETE /projects/{projectId}': (l) => l.projects.delete(ids.projectId),
@@ -196,11 +216,11 @@ function responseFor(key: OperationKey): Response {
 
 describe('operation coverage', () => {
   it('has an SDK method for every operation in the generated table', () => {
-    expect(Object.keys(calls).sort()).toEqual(Object.keys(operations).sort());
-    expect(Object.keys(operations)).toHaveLength(86);
+    expect([...Object.keys(calls), ...pending].sort()).toEqual(Object.keys(operations).sort());
+    expect(Object.keys(operations)).toHaveLength(90);
   });
 
-  it.each(Object.keys(calls) as OperationKey[])('%s', async (key) => {
+  it.each(Object.keys(calls) as CoveredKey[])('%s', async (key) => {
     const operation = operations[key];
     const { lettermint, requests } = client({}, () => responseFor(key));
     await calls[key](lettermint);
@@ -404,6 +424,159 @@ describe('request bodies and options', () => {
       expect(result).toEqual(route);
     }
   );
+});
+
+describe('inbound malware quarantine, unmatched action and complaint rate', () => {
+  const route = {
+    id: 'route_1',
+    project_id: 'project_1',
+    slug: 'incoming',
+    name: 'Incoming',
+    route_type: 'inbound',
+    is_default: false,
+    inbound_spam_threshold: 5,
+    inbound_unmatched_action: 'quarantine',
+    inbound_quarantine_malware: false,
+    created_at: '2026-12-01T12:00:00Z',
+    updated_at: '2026-12-01T12:00:00Z',
+  } as RouteData;
+
+  it('sends the malware quarantine and the unmatched action on route create and update', async () => {
+    const { lettermint, requests } = client({}, (request) =>
+      json(request.method === 'POST' ? 201 : 200, { data: route, message: 'Saved.' })
+    );
+    const create: StoreRouteData = {
+      name: 'Incoming',
+      route_type: 'inbound',
+      inbound_quarantine_malware: false,
+      inbound_unmatched_action: 'reject',
+    };
+    const update: UpdateRouteData = {
+      inbound_quarantine_malware: true,
+      inbound_unmatched_action: 'spam_filter',
+    };
+    const inboundSettings: UpdateRouteData = {
+      inbound_settings: {
+        inbound_quarantine_malware: false,
+        inbound_unmatched_action: 'quarantine',
+      },
+    };
+    const cleared: UpdateRouteData = {
+      inbound_quarantine_malware: null,
+      inbound_unmatched_action: null,
+    };
+
+    const created = await lettermint.routes.create('project/1', create);
+    expect(created.data.inbound_unmatched_action).toBe('quarantine');
+    await lettermint.routes.update('route/1', update);
+    await lettermint.routes.update('route/1', inboundSettings);
+    await lettermint.routes.update('route/1', cleared);
+    await lettermint.routes.update('route/1', { name: 'Renamed' });
+
+    expect(requests.map((r) => [r.method, r.path])).toEqual([
+      ['POST', '/projects/project%2F1/routes'],
+      ['PUT', '/routes/route%2F1'],
+      ['PUT', '/routes/route%2F1'],
+      ['PUT', '/routes/route%2F1'],
+      ['PUT', '/routes/route%2F1'],
+    ]);
+    for (const request of requests) {
+      expect(request.headers.Authorization).toBe(`Bearer ${TEAM_TOKEN}`);
+      expect(request.headers['Content-Type']).toBe('application/json');
+    }
+    expect(requests.map((r) => r.body)).toEqual([
+      create,
+      update,
+      inboundSettings,
+      cleared,
+      { name: 'Renamed' },
+    ]);
+  });
+
+  it('reads the malware quarantine and the unmatched action on a route', async () => {
+    const { lettermint } = client({}, () => json(200, route));
+    const result: RouteData = await lettermint.routes.retrieve('route_1');
+    const action: InboundUnmatchedAction | undefined = result.inbound_unmatched_action;
+    const quarantine: boolean | undefined = result.inbound_quarantine_malware;
+    expect(action).toBe('quarantine');
+    expect(quarantine).toBe(false);
+  });
+
+  it('reads a route without the new settings', async () => {
+    const { inbound_unmatched_action: _, inbound_quarantine_malware: __, ...older } = route;
+    const { lettermint } = client({}, () => json(200, older));
+    const result = await lettermint.routes.retrieve('route_1');
+    expect(result.inbound_unmatched_action).toBeUndefined();
+    expect(result.inbound_quarantine_malware).toBeUndefined();
+  });
+
+  it('reads the malware found in an inbound message', async () => {
+    const malware: MessageMalwareData = {
+      signatures: ['Win.Trojan.Agent-123', 'Eicar-Signature'],
+      detections: [
+        {
+          signature: 'Win.Trojan.Agent-123',
+          kind: 'trojan',
+          platform: 'win',
+          family: 'Agent',
+        },
+        { signature: 'Eicar-Signature', kind: 'test', platform: null, family: null },
+      ],
+    };
+    const message = { id: 'message_1', type: 'inbound', status: 'quarantined', malware };
+    const { lettermint } = client({}, () => json(200, message));
+    const result: MessageData = await lettermint.messages.retrieve('message_1');
+    expect(result.malware).toEqual(malware);
+    const kind: InboundMalwareKind | undefined = result.malware?.detections[0].kind;
+    expect(kind).toBe('trojan');
+  });
+
+  it('reads an inbound message without malware', async () => {
+    const { lettermint } = client({}, () =>
+      json(200, { id: 'message_1', type: 'inbound', status: 'processed' })
+    );
+    const result = await lettermint.messages.retrieve('message_1');
+    expect(result.malware).toBeUndefined();
+  });
+
+  it('reads the malware detection event of a message', async () => {
+    const event = {
+      message_id: 'message_1',
+      event: 'inbound_malware_detected',
+      timestamp: '2026-12-01T12:00:00Z',
+    };
+    const { lettermint } = client({}, () => json(200, { data: [event], next_cursor: null }));
+    const page = await lettermint.messages.events('message_1');
+    const type: MessageEventType = page.data[0].event;
+    expect(type).toBe('inbound_malware_detected');
+  });
+
+  it.each([
+    ['a number', 0.0025],
+    ['null', null],
+    ['absent', undefined],
+  ])('reads a complaint rate that is %s', async (_, rate) => {
+    const totals = {
+      sent: 4000,
+      delivered: 3990,
+      hard_bounced: 10,
+      spam_complaints: 2,
+      ...(rate === undefined ? {} : { complaint_rate: rate }),
+      opened: null,
+      clicked: null,
+      inbound: { received: 0 },
+    };
+    const { lettermint } = client({}, () =>
+      json(200, { from: '2026-11-01', to: '2026-11-30', totals, daily: [] })
+    );
+    const result: StatsData = await lettermint.stats.retrieve({
+      from: '2026-11-01',
+      to: '2026-11-30',
+    });
+    const typed: number | null | undefined = result.totals.complaint_rate;
+    expect(typed).toBe(rate);
+    expect('complaint_rate' in result.totals).toBe(rate !== undefined);
+  });
 });
 
 describe('DKIM upgrade and rotation', () => {
