@@ -5,6 +5,9 @@ import {
   type DomainDkimTransition,
   type DomainMutationResponse,
   type InboundMalwareKind,
+  type InboundRule,
+  type InboundRuleListResponse,
+  type InboundRuleMutationResponse,
   type InboundUnmatchedAction,
   type Lettermint,
   LettermintConfigError,
@@ -49,24 +52,13 @@ const ids = {
   inviteId: 'invite/1',
   roleId: 'role/1',
   tokenId: 'token/1',
+  ruleId: 'rule/1',
 };
 
 type Call = (lettermint: Lettermint) => Promise<unknown> | AsyncGenerator<unknown>;
 
-/**
- * Operations that get their SDK method in the next PR of this stack (the inbound
- * rules of a route). That PR removes this list.
- */
-const pending = [
-  'DELETE /routes/{routeId}/inbound-rules/{ruleId}',
-  'GET /routes/{routeId}/inbound-rules',
-  'PATCH /routes/{routeId}/inbound-rules/{ruleId}',
-  'POST /routes/{routeId}/inbound-rules',
-] as const satisfies readonly OperationKey[];
-type CoveredKey = Exclude<OperationKey, (typeof pending)[number]>;
-
 /** Every operation of the API, called through its public SDK method. */
-const calls: Record<CoveredKey, Call> = {
+const calls: Record<OperationKey, Call> = {
   'DELETE /domains/{domainId}': (l) => l.domains.delete(ids.domainId),
   'DELETE /domains/{domainId}/dkim/upgrade': (l) => l.domains.cancelDkimUpgrade(ids.domainId),
   'DELETE /projects/{projectId}': (l) => l.projects.delete(ids.projectId),
@@ -77,6 +69,8 @@ const calls: Record<CoveredKey, Call> = {
   'DELETE /projects/{projectId}/tracking-domain': (l) =>
     l.projects.trackingDomain.delete(ids.projectId),
   'DELETE /routes/{routeId}': (l) => l.routes.delete(ids.routeId),
+  'DELETE /routes/{routeId}/inbound-rules/{ruleId}': (l) =>
+    l.routes.inboundRules.delete(ids.routeId, ids.ruleId),
   'DELETE /suppressions/{suppressionId}': (l) => l.suppressions.delete(ids.suppressionId),
   'DELETE /team/api-tokens/{tokenId}': (l) => l.team.apiTokens.delete(ids.tokenId),
   'DELETE /team/invites/{inviteId}': (l) => l.team.invites.revoke(ids.inviteId),
@@ -102,6 +96,7 @@ const calls: Record<CoveredKey, Call> = {
   'GET /projects/{projectId}/tracking-domain': (l) =>
     l.projects.trackingDomain.retrieve(ids.projectId),
   'GET /routes/{routeId}': (l) => l.routes.retrieve(ids.routeId),
+  'GET /routes/{routeId}/inbound-rules': (l) => l.routes.inboundRules.list(ids.routeId),
   'GET /stats': (l) => l.stats.retrieve({ from: '2026-01-01', to: '2026-01-31' }),
   'GET /suppressions': (l) => l.suppressions.list(),
   'GET /team': (l) => l.team.retrieve(),
@@ -120,6 +115,8 @@ const calls: Record<CoveredKey, Call> = {
     l.webhooks.deliveries.retrieve(ids.webhookId, ids.deliveryId),
   'PATCH /messages/{messageId}': (l) =>
     l.messages.reschedule(ids.messageId, { scheduled_at: '2026-10-01T09:00:00Z' }),
+  'PATCH /routes/{routeId}/inbound-rules/{ruleId}': (l) =>
+    l.routes.inboundRules.update(ids.routeId, ids.ruleId, { action: 'reject' }),
   'POST /analytics': (l) => l.analytics({ metrics: ['accepted'] }),
   'POST /domains': (l) => l.domains.create({ domain: 'example.test' }),
   'POST /domains/{domainId}/dkim/rotate': (l) => l.domains.rotateDkimKey(ids.domainId),
@@ -145,6 +142,8 @@ const calls: Record<CoveredKey, Call> = {
     l.routes.create(ids.projectId, { name: 'Inbound', route_type: 'inbound' } as never),
   'POST /projects/{projectId}/tracking-domain/verify': (l) =>
     l.projects.trackingDomain.verify(ids.projectId),
+  'POST /routes/{routeId}/inbound-rules': (l) =>
+    l.routes.inboundRules.create(ids.routeId, { action: 'allow', senders: ['example.test'] }),
   'POST /routes/{routeId}/verify-inbound-domain': (l) => l.routes.verifyInboundDomain(ids.routeId),
   'POST /send': (l) =>
     l.emails.send({ from: 'a@example.test', to: ['b@example.test'], subject: 'x' }),
@@ -216,11 +215,11 @@ function responseFor(key: OperationKey): Response {
 
 describe('operation coverage', () => {
   it('has an SDK method for every operation in the generated table', () => {
-    expect([...Object.keys(calls), ...pending].sort()).toEqual(Object.keys(operations).sort());
+    expect(Object.keys(calls).sort()).toEqual(Object.keys(operations).sort());
     expect(Object.keys(operations)).toHaveLength(90);
   });
 
-  it.each(Object.keys(calls) as CoveredKey[])('%s', async (key) => {
+  it.each(Object.keys(calls) as OperationKey[])('%s', async (key) => {
     const operation = operations[key];
     const { lettermint, requests } = client({}, () => responseFor(key));
     await calls[key](lettermint);
@@ -576,6 +575,130 @@ describe('inbound malware quarantine, unmatched action and complaint rate', () =
     const typed: number | null | undefined = result.totals.complaint_rate;
     expect(typed).toBe(rate);
     expect('complaint_rate' in result.totals).toBe(rate !== undefined);
+  });
+});
+
+describe('inbound rules', () => {
+  const rule: InboundRule = {
+    id: 'rule/1',
+    position: 1,
+    action: 'allow',
+    senders: [
+      { type: 'domain', value: 'partner.test' },
+      { type: 'email', value: 'billing@vendor.test' },
+    ],
+    last_matched_at: null,
+    created_at: '2026-12-01T09:00:00Z',
+  };
+
+  it('lists, creates, updates and deletes inbound rules with the team token', async () => {
+    const list: InboundRuleListResponse = {
+      data: [rule, { ...rule, id: 'rule_2', position: 2, action: 'reject', senders: [] }],
+    };
+    const created: InboundRuleMutationResponse = { data: rule, message: 'Inbound rule created.' };
+    const updated: InboundRuleMutationResponse = {
+      data: { ...rule, action: 'quarantine', position: 2 },
+      message: 'Inbound rule updated.',
+    };
+    const { lettermint, requests } = client({}, (request) => {
+      if (request.method === 'GET') return json(200, list);
+      if (request.method === 'POST') return json(201, created);
+      if (request.method === 'PATCH') return json(200, updated);
+      return json(200, { message: 'Inbound rule deleted.' });
+    });
+
+    const rules: InboundRuleListResponse = await lettermint.routes.inboundRules.list('route/1');
+    expect(rules).toEqual(list);
+    const result: InboundRuleMutationResponse = await lettermint.routes.inboundRules.create(
+      'route/1',
+      { action: 'allow', senders: ['partner.test', 'billing@vendor.test'] }
+    );
+    expect(result).toEqual(created);
+    await lettermint.routes.inboundRules.create('route/1', {
+      action: 'reject',
+      senders: ['spam.test'],
+      position: 1,
+    });
+    const changed: InboundRuleMutationResponse = await lettermint.routes.inboundRules.update(
+      'route/1',
+      'rule/1',
+      { action: 'quarantine', position: 2 }
+    );
+    expect(changed).toEqual(updated);
+    await lettermint.routes.inboundRules.update('route/1', 'rule/1', {
+      senders: ['partner.test'],
+    });
+    await lettermint.routes.inboundRules.update('route/1', 'rule/1', {});
+    const removed: MessageResponse = await lettermint.routes.inboundRules.delete(
+      'route/1',
+      'rule/1'
+    );
+    expect(removed).toEqual({ message: 'Inbound rule deleted.' });
+
+    expect(requests.map((r) => `${r.method} ${r.url}`)).toEqual([
+      'GET https://api.lettermint.co/v1/routes/route%2F1/inbound-rules',
+      'POST https://api.lettermint.co/v1/routes/route%2F1/inbound-rules',
+      'POST https://api.lettermint.co/v1/routes/route%2F1/inbound-rules',
+      'PATCH https://api.lettermint.co/v1/routes/route%2F1/inbound-rules/rule%2F1',
+      'PATCH https://api.lettermint.co/v1/routes/route%2F1/inbound-rules/rule%2F1',
+      'PATCH https://api.lettermint.co/v1/routes/route%2F1/inbound-rules/rule%2F1',
+      'DELETE https://api.lettermint.co/v1/routes/route%2F1/inbound-rules/rule%2F1',
+    ]);
+    for (const request of requests) {
+      expect(request.headers.Authorization).toBe(`Bearer ${TEAM_TOKEN}`);
+      expect(request.headers).not.toHaveProperty('x-lettermint-token');
+      expect(request.headers).not.toHaveProperty('Idempotency-Key');
+    }
+    expect(requests.slice(1, 6).map((r) => r.body)).toEqual([
+      { action: 'allow', senders: ['partner.test', 'billing@vendor.test'] },
+      { action: 'reject', senders: ['spam.test'], position: 1 },
+      { action: 'quarantine', position: 2 },
+      { senders: ['partner.test'] },
+      {},
+    ]);
+    for (const index of [1, 2, 3, 4, 5]) {
+      expect(requests[index].headers['Content-Type']).toBe('application/json');
+    }
+    for (const index of [0, 6]) {
+      expect(requests[index].rawBody).toBeUndefined();
+      expect(requests[index].headers).not.toHaveProperty('Content-Type');
+    }
+  });
+
+  it('reads a rule that has matched a message', async () => {
+    const matched = { ...rule, last_matched_at: '2026-12-02T08:30:00Z' };
+    const { lettermint } = client({}, () => json(200, { data: [matched] }));
+    const result = await lettermint.routes.inboundRules.list('route_1');
+    const lastMatchedAt: string | null = result.data[0].last_matched_at;
+    expect(lastMatchedAt).toBe('2026-12-02T08:30:00Z');
+    expect(result.data[0].senders.map((sender) => sender.type)).toEqual(['domain', 'email']);
+  });
+
+  it('rejects a sender that another rule with the same action has', async () => {
+    const invalid = {
+      message: 'The sender partner.test is already in another allow rule.',
+      errors: { 'senders.0': ['The sender partner.test is already in another allow rule.'] },
+    };
+    const { lettermint } = client({}, () => json(422, invalid));
+    const error = await rejection(
+      lettermint.routes.inboundRules.create('route_1', {
+        action: 'allow',
+        senders: ['partner.test'],
+      })
+    );
+    expect(error).toBeInstanceOf(ValidationError);
+    expect(error).toMatchObject({ status: 422, errors: invalid.errors });
+    const update = await rejection(
+      lettermint.routes.inboundRules.update('route_1', 'rule_2', { senders: ['partner.test'] })
+    );
+    expect(update).toBeInstanceOf(ValidationError);
+  });
+
+  it('rejects a change to an unknown rule', async () => {
+    const { lettermint } = client({}, () => json(404, { message: 'Not found.' }));
+    const error = await rejection(lettermint.routes.inboundRules.delete('route_1', 'missing'));
+    expect(error).toBeInstanceOf(NotFoundError);
+    expect(error).toMatchObject({ status: 404 });
   });
 });
 
@@ -1496,6 +1619,25 @@ describe('path parameters', () => {
     ]) {
       await expect(call(lettermint)).rejects.toThrow(
         /^projects\.trackingDomain\.\w+: `projectId` must be/
+      );
+    }
+    for (const call of [
+      (l: Lettermint) => l.routes.inboundRules.list(id as string),
+      (l: Lettermint) =>
+        l.routes.inboundRules.create(id as string, { action: 'allow', senders: ['a.test'] }),
+      (l: Lettermint) => l.routes.inboundRules.update(id as string, 'rule_1', {}),
+      (l: Lettermint) => l.routes.inboundRules.delete(id as string, 'rule_1'),
+    ]) {
+      await expect(call(lettermint)).rejects.toThrow(
+        /^routes\.inboundRules\.\w+: `routeId` must be/
+      );
+    }
+    for (const call of [
+      (l: Lettermint) => l.routes.inboundRules.update('route_1', id as string, {}),
+      (l: Lettermint) => l.routes.inboundRules.delete('route_1', id as string),
+    ]) {
+      await expect(call(lettermint)).rejects.toThrow(
+        /^routes\.inboundRules\.\w+: `ruleId` must be/
       );
     }
     for (const call of [

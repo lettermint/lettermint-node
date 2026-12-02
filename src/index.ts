@@ -19,7 +19,7 @@ export type {
   ReportForwarding,
   TrackingDomain,
 } from './resources/projects';
-export type { Routes } from './resources/routes';
+export type { InboundRules, Routes } from './resources/routes';
 export type {
   Stats,
   Suppressions,

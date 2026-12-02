@@ -244,6 +244,7 @@ describe('redaction', () => {
       lettermint.projects.reportForwarding,
       lettermint.projects.trackingDomain,
       lettermint.routes,
+      lettermint.routes.inboundRules,
       lettermint.stats,
       lettermint.suppressions,
       lettermint.team,
