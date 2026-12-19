@@ -309,6 +309,11 @@ const resent = await lettermint.messages.resend('message-id', { recipients: ['ja
 // Send a webhook delivery's original payload again now; automatic retries continue if it fails.
 await lettermint.webhooks.deliveries.retry('webhook-id', 'delivery-id');
 
+// Send a test delivery: a `webhook.test` event without a body, or a sample of one of the webhook's
+// events. `email` sets the address in the sample. Samples have `"test": true` and IDs that do not exist.
+await lettermint.webhooks.test('webhook-id');
+await lettermint.webhooks.test('webhook-id', { event: 'message.delivered', email: 'jane@example.com' });
+
 // Invite a person to the team; the API sends the invitation email.
 const invite = await lettermint.team.invites.create({
   email: 'jane@example.com',
