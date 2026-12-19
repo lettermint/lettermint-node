@@ -245,8 +245,15 @@ With a team token, the client manages domains, messages, projects, routes, stati
 ```ts
 const lettermint = new Lettermint({ teamToken: process.env.LETTERMINT_TEAM_TOKEN });
 
-const domain = await lettermint.domains.create({ domain: 'acme.com' });
+// `dkim_selector_prefix` is optional: `acme` gives the DKIM selectors `acme1` and `acme2`. Without it,
+// Lettermint picks a random prefix. It cannot be changed after the domain is created.
+const domain = await lettermint.domains.create({ domain: 'acme.com', dkim_selector_prefix: 'acme' });
 await lettermint.domains.verifyDnsRecords(domain.id);
+
+// A domain that is not verified for 30 days becomes inactive (`deactivated_at` is set) and cannot send.
+// Reactivate it; with managed DKIM, update the two new DKIM CNAME records from the response in your DNS.
+const reactivated = await lettermint.domains.reactivate(domain.id);
+console.log(reactivated.data.deactivated_at); // null
 
 // Move a domain with a DKIM TXT record to managed DKIM: add the two new CNAME records from the
 // response, then activate when `dkim_transition.state` is `ready_to_activate`.
@@ -332,7 +339,7 @@ await lettermint.team.apiTokens.delete(teamToken.data.id);
 
 | Property | Methods |
 | --- | --- |
-| `domains` | `list`, `iterate`, `create`, `retrieve`, `delete`, `verifyDnsRecords`, `verifyDnsRecord`, `startDkimUpgrade`, `cancelDkimUpgrade`, `activateDkimUpgrade`, `rotateDkimKey`, `updateProjects` |
+| `domains` | `list`, `iterate`, `create`, `retrieve`, `delete`, `verifyDnsRecords`, `verifyDnsRecord`, `startDkimUpgrade`, `cancelDkimUpgrade`, `activateDkimUpgrade`, `rotateDkimKey`, `reactivate`, `updateProjects` |
 | `messages` | `list`, `iterate`, `retrieve`, `events`, `iterateEvents`, `source`, `html`, `text`, `reschedule`, `cancel`, `process`, `resend` |
 | `projects` | `list`, `iterate`, `create`, `retrieve`, `update`, `delete`, `rotateToken` |
 | `projects.reportForwarding` | `retrieve`, `update`, `delete`, `verify`, `resendCode` |

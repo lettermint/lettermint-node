@@ -62,7 +62,10 @@ export class Domains extends ApiResource {
     });
   }
 
-  /** Checks every DNS record of the domain. */
+  /**
+   * Checks every DNS record of the domain. Throws a `ConflictError`
+   * (`DOMAIN_INACTIVE`) for an inactive domain; `reactivate` it first.
+   */
   verifyDnsRecords(
     domainId: string,
     options?: RequestOptions
@@ -74,7 +77,10 @@ export class Domains extends ApiResource {
     });
   }
 
-  /** Checks one DNS record of the domain. */
+  /**
+   * Checks one DNS record of the domain. Throws a `ConflictError`
+   * (`DOMAIN_INACTIVE`) for an inactive domain; `reactivate` it first.
+   */
   verifyDnsRecord(
     domainId: string,
     recordId: string,
@@ -147,6 +153,24 @@ export class Domains extends ApiResource {
   rotateDkimKey(domainId: string, options?: RequestOptions): Promise<DomainMutationResponse> {
     return this.request('POST /domains/{domainId}/dkim/rotate', {
       label: 'domains.rotateDkimKey',
+      path: { domainId },
+      options,
+    });
+  }
+
+  /**
+   * Reactivates an inactive domain. A domain becomes inactive (`deactivated_at`
+   * is set) when it is not verified for 30 days; its DKIM records are then
+   * removed and it cannot send. For a domain with managed DKIM, reactivation
+   * creates two new DKIM CNAME records: update them in your DNS, because the
+   * old targets no longer exist. A domain with a DKIM TXT record keeps its
+   * record. The domain then starts verification again, with a new 30 days.
+   * For an active domain, nothing changes. Throws a `ValidationError`
+   * (`DOMAIN_REACTIVATION_UNAVAILABLE`) when the domain cannot be reactivated.
+   */
+  reactivate(domainId: string, options?: RequestOptions): Promise<DomainMutationResponse> {
+    return this.request('POST /domains/{domainId}/reactivate', {
+      label: 'domains.reactivate',
       path: { domainId },
       options,
     });
