@@ -35,6 +35,8 @@ import {
   type TeamApiTokenCreatedResponse,
   type TeamInviteData,
   type TeamRoleData,
+  type TestWebhookData,
+  type TestWebhookResponse,
   type UpdateRouteData,
   type UpdateWebhookData,
   ValidationError,
@@ -42,7 +44,15 @@ import {
   type WebhookDeliveryStatus,
 } from '../src';
 import { type OperationKey, operations } from '../src/generated/operations';
-import { SENDING_TOKEN, TEAM_TOKEN, client, json, rejection, text } from './helpers';
+import {
+  type RecordedRequest,
+  SENDING_TOKEN,
+  TEAM_TOKEN,
+  client,
+  json,
+  rejection,
+  text,
+} from './helpers';
 
 const ids = {
   domainId: 'domain/1',
@@ -901,6 +911,91 @@ describe('domain reactivation', () => {
       { domain: 'acme.test', dkim_selector_prefix: null },
       { domain: 'acme.test' },
     ]);
+  });
+});
+
+describe('webhook test samples', () => {
+  const queued: TestWebhookResponse = {
+    message: 'Test webhook queued.',
+    delivery_id: 'delivery_1',
+  };
+
+  function expectTestRequest(request: RecordedRequest) {
+    expect(request.method).toBe('POST');
+    expect(request.url).toBe('https://api.lettermint.co/v1/webhooks/webhook%2F1/test');
+    expect(request.headers.Authorization).toBe(`Bearer ${TEAM_TOKEN}`);
+    expect(request.headers).not.toHaveProperty('x-lettermint-token');
+    expect(request.headers).not.toHaveProperty('Idempotency-Key');
+  }
+
+  it('sends a webhook.test delivery without a body', async () => {
+    const { lettermint, requests } = client({}, () => json(200, queued));
+    const result: TestWebhookResponse = await lettermint.webhooks.test('webhook/1');
+    expect(result).toEqual(queued);
+    await lettermint.webhooks.test('webhook/1', { timeout: 5_000 });
+    await lettermint.webhooks.test('webhook/1', {});
+    await lettermint.webhooks.test('webhook/1', undefined, { timeout: 5_000 });
+    expect(requests).toHaveLength(4);
+    for (const request of requests) {
+      expectTestRequest(request);
+      expect(request.rawBody).toBeUndefined();
+      expect(request.headers).not.toHaveProperty('Content-Type');
+    }
+  });
+
+  it('still reads options in the second argument', async () => {
+    const { lettermint } = client({}, () => new Promise<Response>(() => {}));
+    const controller = new AbortController();
+    const reason = new Error('stopped');
+    const call = lettermint.webhooks.test('webhook/1', { signal: controller.signal });
+    controller.abort(reason);
+    await expect(call).rejects.toBe(reason);
+  });
+
+  it('sends a sample of an event, with or without an email address', async () => {
+    const { lettermint, requests } = client({}, () => json(200, queued));
+    const sample: TestWebhookData = { event: 'message.delivered', email: 'jane@example.test' };
+    const result: TestWebhookResponse = await lettermint.webhooks.test('webhook/1', sample);
+    expect(result).toEqual(queued);
+    await lettermint.webhooks.test('webhook/1', { event: 'message.hard_bounced' });
+    await lettermint.webhooks.test('webhook/1', { email: 'jane@example.test' }, { timeout: 5_000 });
+    await lettermint.webhooks.test('webhook/1', { event: 'webhook.test', email: null });
+    await lettermint.webhooks.test('webhook/1', {}, { timeout: 5_000 });
+    expect(requests.map((request) => request.body)).toEqual([
+      sample,
+      { event: 'message.hard_bounced' },
+      { email: 'jane@example.test' },
+      { event: 'webhook.test', email: null },
+      {},
+    ]);
+    for (const request of requests) {
+      expectTestRequest(request);
+      expect(request.headers['Content-Type']).toBe('application/json');
+    }
+  });
+
+  it('rejects an invalid body', async () => {
+    const body = {
+      message: 'The selected event is invalid.',
+      errors: { event: ['The selected event is invalid.'] },
+    };
+    const { lettermint } = client({}, () => json(422, body));
+    const error = await rejection(
+      lettermint.webhooks.test('webhook/1', { event: 'message.delivered' })
+    );
+    expect(error).toBeInstanceOf(ValidationError);
+    expect(error).toMatchObject({ status: 422, errors: body.errors });
+  });
+
+  it('types the body and the options apart', () => {
+    const { lettermint } = client({}, () => json(200, queued));
+    const typeOnly = () => {
+      // @ts-expect-error `event` must be a webhook event
+      void lettermint.webhooks.test('webhook/1', { event: 1 });
+      // @ts-expect-error a body field and an option cannot share one argument
+      void lettermint.webhooks.test('webhook/1', { event: 'webhook.test', timeout: 5_000 });
+    };
+    expect(typeOnly).toBeInstanceOf(Function);
   });
 });
 
