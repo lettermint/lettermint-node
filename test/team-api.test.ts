@@ -3,6 +3,7 @@ import {
   ConflictError,
   type DomainData,
   type DomainDkimTransition,
+  type DomainListData,
   type DomainMutationResponse,
   type InboundMalwareKind,
   type InboundRule,
@@ -27,14 +28,18 @@ import {
   type RetryWebhookDeliveryResponse,
   type RouteData,
   type StatsData,
+  type StoreDomainData,
   type StoreRouteData,
+  type StoreWebhookData,
   type TeamApiToken,
   type TeamApiTokenCreatedResponse,
   type TeamInviteData,
   type TeamRoleData,
   type UpdateRouteData,
+  type UpdateWebhookData,
   ValidationError,
   type WebhookDeliveryData,
+  type WebhookDeliveryStatus,
 } from '../src';
 import { type OperationKey, operations } from '../src/generated/operations';
 import { SENDING_TOKEN, TEAM_TOKEN, client, json, rejection, text } from './helpers';
@@ -126,6 +131,7 @@ const calls: Record<OperationKey, Call> = {
   'POST /domains/{domainId}/dns-records/verify': (l) => l.domains.verifyDnsRecords(ids.domainId),
   'POST /domains/{domainId}/dns-records/{recordId}/verify': (l) =>
     l.domains.verifyDnsRecord(ids.domainId, ids.recordId),
+  'POST /domains/{domainId}/reactivate': (l) => l.domains.reactivate(ids.domainId),
   'POST /messages/{messageId}/cancel': (l) => l.messages.cancel(ids.messageId),
   'POST /messages/{messageId}/process': (l) => l.messages.process(ids.messageId),
   'POST /messages/{messageId}/resend': (l) =>
@@ -216,7 +222,7 @@ function responseFor(key: OperationKey): Response {
 describe('operation coverage', () => {
   it('has an SDK method for every operation in the generated table', () => {
     expect(Object.keys(calls).sort()).toEqual(Object.keys(operations).sort());
-    expect(Object.keys(operations)).toHaveLength(90);
+    expect(Object.keys(operations)).toHaveLength(91);
   });
 
   it.each(Object.keys(calls) as OperationKey[])('%s', async (key) => {
@@ -238,11 +244,13 @@ describe('operation coverage', () => {
       expect(request.headers).not.toHaveProperty('x-lettermint-token');
     }
     expect(request.headers.Accept).toBe('application/json');
-    if (operation.request) {
-      expect(request.headers['Content-Type']).toBe('application/json');
-    } else {
-      expect(request.rawBody).toBeUndefined();
+    if (request.rawBody === undefined) {
+      // Only an operation without a request body, or with an optional one, sends no body.
+      expect(operation.request?.required ?? false).toBe(false);
       expect(request.headers).not.toHaveProperty('Content-Type');
+    } else {
+      expect(operation.request).not.toBeNull();
+      expect(request.headers['Content-Type']).toBe('application/json');
     }
   });
 });
@@ -376,6 +384,31 @@ describe('request bodies and options', () => {
     expect((await lettermint.webhooks.update('webhook-id', state)).data.has_basic_auth).toBe(true);
     expect(requests[0].body).toEqual(create);
     expect(requests[1].body).toEqual(state);
+  });
+
+  it('sends the except_projects and except_routes webhook scopes', async () => {
+    const { lettermint, requests } = client({}, () => json(200, { data: {} }));
+    const create: StoreWebhookData = {
+      name: 'Fixture',
+      url: 'https://example.test/hook',
+      events: ['message.delivered'],
+      scope: 'except_projects',
+      project_ids: ['project_1'],
+    };
+    const update: UpdateWebhookData = { scope: 'except_routes', route_ids: ['route_1'] };
+    await lettermint.webhooks.create(create);
+    await lettermint.webhooks.update('webhook-id', update);
+    expect(requests[0].body).toEqual(create);
+    expect(requests[1].body).toEqual(update);
+  });
+
+  it('reads the connection_error webhook delivery status', async () => {
+    const { lettermint } = client({}, () =>
+      json(200, { id: 'delivery_1', status: 'connection_error' })
+    );
+    const result: WebhookDeliveryData = await lettermint.webhooks.deliveries.retrieve('w', 'd');
+    const status: WebhookDeliveryStatus = result.status;
+    expect(status).toBe('connection_error');
   });
 
   it('sends analytics queries and report forwarding payloads', async () => {
@@ -762,6 +795,112 @@ describe('DKIM upgrade and rotation', () => {
     const error = await rejection(lettermint.domains.activateDkimUpgrade('domain/1'));
     expect(error).toBeInstanceOf(ValidationError);
     expect(error).toMatchObject({ status: 422, code: 'DKIM_UPGRADE_NOT_READY' });
+  });
+});
+
+describe('domain reactivation', () => {
+  const domain = {
+    id: 'domain/1',
+    domain: 'acme.test',
+    dkim_mode: 'managed_cname',
+    dkim_selector_prefix: 'acme',
+    rotation_ready: false,
+    status_changed_at: '2026-12-01T09:00:00Z',
+    deactivated_at: null,
+    created_at: '2026-10-01T09:00:00Z',
+  } as DomainData;
+
+  it('reactivates a domain with POST and the team token, without a body', async () => {
+    const body: DomainMutationResponse = { data: domain, message: 'Domain reactivated.' };
+    const { lettermint, requests } = client({}, () => json(200, body));
+    const result: DomainMutationResponse = await lettermint.domains.reactivate('domain/1');
+    expect(result).toEqual(body);
+    const deactivatedAt: string | null | undefined = result.data.deactivated_at;
+    expect(deactivatedAt).toBeNull();
+    const prefix: string | undefined = result.data.dkim_selector_prefix;
+    expect(prefix).toBe('acme');
+    expect(requests).toHaveLength(1);
+    const [request] = requests;
+    expect(request.method).toBe('POST');
+    expect(request.url).toBe('https://api.lettermint.co/v1/domains/domain%2F1/reactivate');
+    expect(request.headers.Authorization).toBe(`Bearer ${TEAM_TOKEN}`);
+    expect(request.headers).not.toHaveProperty('x-lettermint-token');
+    expect(request.headers).not.toHaveProperty('Idempotency-Key');
+    expect(request.rawBody).toBeUndefined();
+    expect(request.headers).not.toHaveProperty('Content-Type');
+  });
+
+  it('needs the team token', async () => {
+    const { lettermint, fetch } = client({ teamToken: undefined });
+    await expect(lettermint.domains.reactivate('domain/1')).rejects.toThrow(
+      'domains.reactivate needs `teamToken`'
+    );
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('reads deactivated_at on a domain and in the domain list', async () => {
+    const inactive = { ...domain, deactivated_at: '2026-12-01T09:00:00Z' };
+    const { lettermint } = client({}, (request) =>
+      request.url.includes('/domains/')
+        ? json(200, inactive)
+        : json(200, { data: [inactive], next_cursor: null })
+    );
+    const retrieved: DomainData = await lettermint.domains.retrieve('domain/1');
+    expect(retrieved.deactivated_at).toBe('2026-12-01T09:00:00Z');
+    const page = await lettermint.domains.list();
+    const listed: DomainListData = page.data[0];
+    expect(listed.deactivated_at).toBe('2026-12-01T09:00:00Z');
+  });
+
+  it('reads a domain without deactivated_at and dkim_selector_prefix keys', async () => {
+    const { deactivated_at: _, dkim_selector_prefix: __, ...older } = domain;
+    const { lettermint } = client({}, () => json(200, older));
+    const result: DomainData = await lettermint.domains.retrieve('domain/1');
+    expect(result.deactivated_at).toBeUndefined();
+    expect(result.dkim_selector_prefix).toBeUndefined();
+  });
+
+  it('rejects a domain that cannot be reactivated', async () => {
+    const body = {
+      error: {
+        code: 'DOMAIN_REACTIVATION_UNAVAILABLE',
+        message: 'The domain cannot be reactivated.',
+      },
+    };
+    const { lettermint } = client({}, () => json(422, body));
+    const error = await rejection(lettermint.domains.reactivate('domain/1'));
+    expect(error).toBeInstanceOf(ValidationError);
+    expect(error).toMatchObject({ status: 422, code: 'DOMAIN_REACTIVATION_UNAVAILABLE' });
+  });
+
+  it('rejects an unknown domain', async () => {
+    const { lettermint } = client({}, () =>
+      json(404, { error: { code: 'RESOURCE_NOT_FOUND', message: 'Not found.' } })
+    );
+    const error = await rejection(lettermint.domains.reactivate('missing'));
+    expect(error).toBeInstanceOf(NotFoundError);
+    expect(error).toMatchObject({ status: 404, code: 'RESOURCE_NOT_FOUND' });
+  });
+
+  it('rejects DNS verification of an inactive domain', async () => {
+    const body = { error: { code: 'DOMAIN_INACTIVE', message: 'The domain is inactive.' } };
+    const { lettermint } = client({}, () => json(409, body));
+    const error = await rejection(lettermint.domains.verifyDnsRecords('domain/1'));
+    expect(error).toBeInstanceOf(ConflictError);
+    expect(error).toMatchObject({ status: 409, code: 'DOMAIN_INACTIVE' });
+  });
+
+  it('sends dkim_selector_prefix when creating a domain', async () => {
+    const { lettermint, requests } = client({}, () => json(201, domain));
+    const input: StoreDomainData = { domain: 'acme.test', dkim_selector_prefix: 'acme' };
+    await lettermint.domains.create(input);
+    await lettermint.domains.create({ domain: 'acme.test', dkim_selector_prefix: null });
+    await lettermint.domains.create({ domain: 'acme.test' });
+    expect(requests.map((request) => request.body)).toEqual([
+      { domain: 'acme.test', dkim_selector_prefix: 'acme' },
+      { domain: 'acme.test', dkim_selector_prefix: null },
+      { domain: 'acme.test' },
+    ]);
   });
 });
 
@@ -1648,6 +1787,9 @@ describe('path parameters', () => {
     ]) {
       await expect(call(lettermint)).rejects.toThrow(/^domains\.\w+Dkim\w+: `domainId` must be/);
     }
+    await expect(lettermint.domains.reactivate(id as string)).rejects.toThrow(
+      /^domains\.reactivate: `domainId` must be/
+    );
     expect(fetch).not.toHaveBeenCalled();
   });
 });

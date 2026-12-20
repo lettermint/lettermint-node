@@ -3,8 +3,11 @@ import {
   type BatchEmailMessage,
   ConflictError,
   type EmailMessage,
+  type IdempotencyConflictDetails,
+  type IdempotencyError,
   LettermintValidationError,
   ServerError,
+  ValidationError,
 } from '../src';
 import { SENDING_TOKEN, TEAM_TOKEN, client, delay, json, rejection, thrown } from './helpers';
 
@@ -235,6 +238,30 @@ describe('emails.sendBatch', () => {
     const second = await rejection(lettermint.emails.sendBatch(batch));
     expect(second).toBeInstanceOf(ServerError);
     expect((second as ServerError).details).toEqual(accepted);
+  });
+
+  it.each([
+    [409, 'IDEMPOTENCY_CONFLICT', ConflictError],
+    [422, 'INVALID_IDEMPOTENCY_KEY', ValidationError],
+  ] as const)('exposes the idempotency error body of a %s', async (status, code, type) => {
+    const details: IdempotencyConflictDetails = {
+      reason: 'concurrent_idempotent_requests',
+      outcome_unknown: true,
+    };
+    const body: IdempotencyError = {
+      error: { code, message: 'Idempotency error.', ...(status === 409 ? { details } : {}) },
+      message: 'Idempotency error.',
+    };
+    const { lettermint } = client({}, () => json(status, body));
+    const error = await rejection(
+      lettermint.emails.send(
+        { from: 'a@example.test', to: ['b@example.test'], subject: 'x' },
+        { idempotencyKey: 'order-1' }
+      )
+    );
+    expect(error).toBeInstanceOf(type);
+    expect(error).toMatchObject({ status, code, body });
+    expect((error as ConflictError).details).toEqual(status === 409 ? details : undefined);
   });
 
   it('names the invalid message', async () => {
