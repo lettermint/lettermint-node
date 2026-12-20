@@ -6,6 +6,7 @@ import type {
   MessageResponse,
   RetryWebhookDeliveryResponse,
   StoreWebhookData,
+  TestWebhookData,
   TestWebhookResponse,
   UpdateWebhookData,
   WebhookData,
@@ -18,6 +19,11 @@ import type {
 import type { NestedQuery } from '../query';
 import type { RequestOptions, Transport } from '../transport';
 import { ApiResource } from './base';
+
+/** Whether `value` is a `TestWebhookData` body rather than `RequestOptions`. */
+function hasTestWebhookField(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && ('event' in value || 'email' in value);
+}
 
 /** Delivery attempts of a webhook. Team token. */
 export class WebhookDeliveries extends ApiResource {
@@ -145,12 +151,34 @@ export class Webhooks extends ApiResource {
     });
   }
 
-  /** Sends a `webhook.test` delivery. */
-  test(webhookId: string, options?: RequestOptions): Promise<TestWebhookResponse> {
+  /**
+   * Sends a test delivery to the webhook. Without a body, it sends a
+   * `webhook.test` event. Set `event` to one of the webhook's events to send a
+   * sample of that event, and `email` to choose the address in it: the
+   * recipient of an outbound message event, the sender of an inbound event,
+   * or the suppressed address of a suppression event. A sample has the shape
+   * of the real event, sample values, `"test": true` and IDs that do not
+   * exist. `test(webhookId, options)` still works and sends no body.
+   */
+  test(webhookId: string, options?: RequestOptions): Promise<TestWebhookResponse>;
+  test(
+    webhookId: string,
+    body?: TestWebhookData,
+    options?: RequestOptions
+  ): Promise<TestWebhookResponse>;
+  test(
+    webhookId: string,
+    bodyOrOptions?: TestWebhookData | RequestOptions,
+    options?: RequestOptions
+  ): Promise<TestWebhookResponse> {
+    // Before the body was added, the second argument was the options. Read it
+    // as options when no third argument follows and it has no body field.
+    const legacy = options === undefined && !hasTestWebhookField(bodyOrOptions);
     return this.request('POST /webhooks/{webhookId}/test', {
       label: 'webhooks.test',
       path: { webhookId },
-      options,
+      body: legacy ? undefined : (bodyOrOptions as TestWebhookData | undefined),
+      options: legacy ? (bodyOrOptions as RequestOptions | undefined) : options,
     });
   }
 
